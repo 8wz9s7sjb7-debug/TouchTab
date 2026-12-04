@@ -1,0 +1,5 @@
+bin/
+obj/
+TouchTab.exe
+*.user
+*.suo
