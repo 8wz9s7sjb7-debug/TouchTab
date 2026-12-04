@@ -1,5 +1,7 @@
 # TouchTab
 
+**中文** | [English](README.en.md)
+
 把 Windows 精确式触控板（Precision Touchpad）变成**原生触摸输入**的小工具：开启后触控板不再移动鼠标，而是向系统注入真实的触摸事件，从而支持需要触摸的多指手势、绘图、平板类应用。
 
 单文件 C# 程序，无需安装、无第三方依赖，只要 .NET Framework 4.x（Windows 自带）。
