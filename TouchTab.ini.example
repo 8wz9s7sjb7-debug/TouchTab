@@ -1,0 +1,8 @@
+﻿# TouchTab 配置
+Hotkey=Ctrl+Alt+F9
+BlockOthers=True
+ScreenIndex=0
+AreaWidth=98.0
+AreaHeight=95.0
+ShowDots=False
+HideDotsFullscreen=True
