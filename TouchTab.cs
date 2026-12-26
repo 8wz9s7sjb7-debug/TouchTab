@@ -1,5 +1,6 @@
-// TouchTab v1 —— 触控板 → 平板模式（合成指针触摸）
-// 只保留必要逻辑：读 PTP 报文 → 按接触标志位判定抬手 → 注入原生触摸。
+// TouchTab v1 —— 触控板 → 平板模式（合成指针触摸）/ 笔模式（合成笔悬停 + 落笔）
+// 读 PTP 报文 → 按 Tip Switch / 标志位判定接触 → 注入原生触摸；或把接触映射成笔悬停、
+// clickpad 的 Button 1 映射成落笔。系统不允许创建合成笔设备时自动回退到鼠标兼容模式。
 // 编译：csc /target:winexe /platform:x64 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll
 using System;
 using System.Collections.Generic;
@@ -97,11 +98,42 @@ namespace TouchTab
             public uint pressure;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct POINTER_PEN_INFO
+        {
+            public POINTER_INFO pointerInfo;
+            public uint penFlags;
+            public uint penMask;
+            public uint pressure;
+            public uint rotation;
+            public int tiltX;
+            public int tiltY;
+        }
+
         [StructLayout(LayoutKind.Explicit, Size = 152)]
         internal struct POINTER_TYPE_INFO
         {
             [FieldOffset(0)] public uint Type;
             [FieldOffset(8)] public POINTER_TOUCH_INFO Touch;
+            [FieldOffset(8)] public POINTER_PEN_INFO Pen;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct MOUSEINPUT
+        {
+            public int dx;
+            public int dy;
+            public uint mouseData;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct INPUT
+        {
+            public uint type;
+            public MOUSEINPUT mi;
         }
 
         internal const int WM_INPUT = 0x00FF;
@@ -127,6 +159,7 @@ namespace TouchTab
         internal const int SM_CYVIRTUALSCREEN = 79;
 
         internal const uint PT_TOUCH = 2;
+        internal const uint PT_PEN = 3;
         internal const uint POINTER_FLAG_NEW = 0x00000001;
         internal const uint POINTER_FLAG_INRANGE = 0x00000002;
         internal const uint POINTER_FLAG_INCONTACT = 0x00000004;
@@ -137,6 +170,13 @@ namespace TouchTab
         internal const uint TOUCH_MASK_ORIENTATION = 0x00000002;
         internal const uint TOUCH_MASK_PRESSURE = 0x00000004;
         internal const uint TOUCH_FEEDBACK_DEFAULT = 0x1;
+        internal const uint PEN_MASK_PRESSURE = 0x00000001;
+        internal const uint INPUT_MOUSE = 0;
+        internal const uint MOUSEEVENTF_MOVE = 0x0001;
+        internal const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+        internal const uint MOUSEEVENTF_LEFTUP = 0x0004;
+        internal const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+        internal const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
 
         internal const int WH_MOUSE_LL = 14;
         internal const uint LLMHF_INJECTED = 0x00000001;
@@ -181,6 +221,9 @@ namespace TouchTab
         internal static extern bool InitializeTouchInjection(uint maxCount, uint mode);
 
         [DllImport("user32.dll", SetLastError = true)]
+        internal static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll", SetLastError = true)]
         internal static extern bool InjectTouchInput(uint count, POINTER_TOUCH_INFO[] contacts);
 
         [DllImport("user32.dll", SetLastError = true)]
@@ -211,11 +254,18 @@ namespace TouchTab
         internal static extern int HidP_GetValueCaps(int reportType, IntPtr valueCaps, ref ushort length, IntPtr preparsed);
 
         [DllImport("hid.dll")]
+        internal static extern int HidP_GetButtonCaps(int reportType, IntPtr buttonCaps, ref ushort length, IntPtr preparsed);
+
+        [DllImport("hid.dll")]
         internal static extern int HidP_GetLinkCollectionNodes(IntPtr nodes, ref uint length, IntPtr preparsed);
 
         [DllImport("hid.dll")]
         internal static extern int HidP_GetUsageValue(int reportType, ushort usagePage, ushort linkCollection,
             ushort usage, out uint value, IntPtr preparsed, IntPtr report, uint reportLength);
+
+        [DllImport("hid.dll")]
+        internal static extern int HidP_GetUsages(int reportType, ushort usagePage, ushort linkCollection,
+            ushort[] usageList, ref uint usageLength, IntPtr preparsed, IntPtr report, uint reportLength);
 
         internal delegate IntPtr LowLevelMouseProc(int code, IntPtr wParam, IntPtr lParam);
     }
@@ -228,6 +278,7 @@ namespace TouchTab
         public IntPtr Preparsed = IntPtr.Zero;
         public int MinX, MaxX, MinY, MaxY;
         public bool HasXFlag, HasYFlag;
+        public bool HasButton;          // 是否报告 Button 1（触控板按压 / clickpad）
         public bool[] ContactLink;
 
         public string ShortName
@@ -289,9 +340,14 @@ namespace TouchTab
                 if (N.HidP_GetCaps(prep, caps) < 0) return Fail(prep);
 
                 int linkCount = (ushort)Marshal.ReadInt16(caps, 44);
+                int buttonCount = (ushort)Marshal.ReadInt16(caps, 46);
                 int valueCount = (ushort)Marshal.ReadInt16(caps, 48);
                 if (valueCount <= 0) return Fail(prep);
 
+                // 哪个链接集合是触点集合，直接看描述符里谁带了 X/Y。比猜节点 usage 通用：
+                // 标准 PTP 的每个手指是 Digitizer/Finger (0x0D/0x22)，不是 0x51。
+                bool[] contactLinks = new bool[Math.Max(1, linkCount)];
+                int maxContactLc = 0;
                 IntPtr vc = Marshal.AllocHGlobal(72 * valueCount);
                 try
                 {
@@ -302,6 +358,7 @@ namespace TouchTab
                         {
                             IntPtr p = new IntPtr(vc.ToInt64() + i * 72);
                             ushort page = (ushort)Marshal.ReadInt16(p, 0);
+                            ushort vlc = (ushort)Marshal.ReadInt16(p, 6);
                             bool isRange = Marshal.ReadByte(p, 12) != 0;
                             int logMin = Marshal.ReadInt32(p, 40);
                             int logMax = Marshal.ReadInt32(p, 44);
@@ -313,13 +370,29 @@ namespace TouchTab
                             // 有些描述符把 X/Y 写成一段 usage 区间，两种写法都要认
                             if (isRange)
                             {
-                                if (!pad.HasXFlag && u0 <= 0x30 && u1 >= 0x30) { pad.MinX = logMin; pad.MaxX = logMax; pad.HasXFlag = true; }
-                                if (!pad.HasYFlag && u0 <= 0x31 && u1 >= 0x31) { pad.MinY = logMin; pad.MaxY = logMax; pad.HasYFlag = true; }
+                                if (u0 <= 0x30 && u1 >= 0x30)
+                                {
+                                    if (!pad.HasXFlag) { pad.MinX = logMin; pad.MaxX = logMax; pad.HasXFlag = true; }
+                                    MarkContactLink(contactLinks, vlc, ref maxContactLc);
+                                }
+                                if (u0 <= 0x31 && u1 >= 0x31)
+                                {
+                                    if (!pad.HasYFlag) { pad.MinY = logMin; pad.MaxY = logMax; pad.HasYFlag = true; }
+                                    MarkContactLink(contactLinks, vlc, ref maxContactLc);
+                                }
                                 continue;
                             }
 
-                            if (u0 == 0x30 && !pad.HasXFlag) { pad.MinX = logMin; pad.MaxX = logMax; pad.HasXFlag = true; }
-                            else if (u0 == 0x31 && !pad.HasYFlag) { pad.MinY = logMin; pad.MaxY = logMax; pad.HasYFlag = true; }
+                            if (u0 == 0x30)
+                            {
+                                if (!pad.HasXFlag) { pad.MinX = logMin; pad.MaxX = logMax; pad.HasXFlag = true; }
+                                MarkContactLink(contactLinks, vlc, ref maxContactLc);
+                            }
+                            else if (u0 == 0x31)
+                            {
+                                if (!pad.HasYFlag) { pad.MinY = logMin; pad.MaxY = logMax; pad.HasYFlag = true; }
+                                MarkContactLink(contactLinks, vlc, ref maxContactLc);
+                            }
                         }
                     }
                 }
@@ -332,6 +405,51 @@ namespace TouchTab
                 if (pad.MaxX <= pad.MinX) pad.MaxX = pad.MinX + 1;
                 if (pad.MaxY <= pad.MinY) pad.MaxY = pad.MinY + 1;
 
+                if (contactLinks.Length <= maxContactLc)
+                {
+                    bool[] grown = new bool[maxContactLc + 1];
+                    Array.Copy(contactLinks, grown, contactLinks.Length);
+                    contactLinks = grown;
+                }
+                int contactCount = 0;
+                for (int i = 0; i < contactLinks.Length; i++) if (contactLinks[i]) contactCount++;
+                if (contactCount == 0)
+                {
+                    // 描述符没把 X/Y 标进手指集合（少见）：退回把所有集合都当触点集合试一遍
+                    for (int i = 0; i < contactLinks.Length; i++) contactLinks[i] = true;
+                }
+                pad.ContactLink = contactLinks;
+
+                // 是否报告 Button 1（Keyboard/Button 页 0x09 usage 0x01，位于 TLC）：
+                // PTP 规范要求 clickpad 用这个位表示“按压到位”，不一定有单独的 in-range 字节。
+                if (buttonCount > 0)
+                {
+                    IntPtr bc = Marshal.AllocHGlobal(72 * buttonCount);
+                    try
+                    {
+                        ushort blen = (ushort)buttonCount;
+                        if (N.HidP_GetButtonCaps(N.HidP_Input, bc, ref blen, prep) >= 0)
+                        {
+                            for (int i = 0; i < blen; i++)
+                            {
+                                IntPtr p = new IntPtr(bc.ToInt64() + i * 72);
+                                ushort page = (ushort)Marshal.ReadInt16(p, 0);
+                                if (page != 0x09) continue;
+                                ushort lc = (ushort)Marshal.ReadInt16(p, 6);
+                                if (lc != 0) continue;
+                                bool isRange = Marshal.ReadByte(p, 12) != 0;
+                                ushort u0 = (ushort)Marshal.ReadInt16(p, 56);
+                                ushort u1 = (ushort)Marshal.ReadInt16(p, 58);
+                                if (isRange ? (u0 <= 1 && u1 >= 1) : u0 == 1) { pad.HasButton = true; break; }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(bc);
+                    }
+                }
+
                 if (linkCount > 0)
                 {
                     int nodeSize = IntPtr.Size == 8 ? 24 : 20;
@@ -341,6 +459,7 @@ namespace TouchTab
                         uint nodeLen = (uint)linkCount;
                         if (N.HidP_GetLinkCollectionNodes(nodes, ref nodeLen, prep) >= 0 && nodeLen > 0)
                         {
+                            bool[] oldLinks = pad.ContactLink;
                             pad.ContactLink = new bool[nodeLen];
                             int found = 0;
                             for (int i = 0; i < nodeLen; i++)
@@ -352,8 +471,11 @@ namespace TouchTab
                                 pad.ContactLink[i] = isContact;
                                 if (isContact) found++;
                             }
-                            // 描述符没标出触点集合时，所有集合都当触点集合处理
-                            if (found == 0) for (int i = 0; i < nodeLen; i++) pad.ContactLink[i] = true;
+                            // 节点 usage 认不出触点集合时，用前面按 X/Y 推出来的结果（更通用）
+                            if (found == 0)
+                            {
+                                for (int i = 0; i < nodeLen && i < oldLinks.Length; i++) pad.ContactLink[i] = oldLinks[i];
+                            }
                         }
                     }
                     finally
@@ -375,6 +497,44 @@ namespace TouchTab
         {
             Marshal.FreeHGlobal(prep);
             return null;
+        }
+
+        private static void MarkContactLink(bool[] links, int lc, ref int maxLc)
+        {
+            if (lc >= 0 && lc < links.Length) links[lc] = true;
+            if (lc > maxLc) maxLc = lc;
+        }
+
+        private static readonly ushort[] UsageBuf = new ushort[16];
+
+        /// <summary>某个触点集合当前是否接触（读 Tip Switch button usage，任何 PTP 设备都有）。</summary>
+        private static bool? TipSwitchDown(Pad pad, IntPtr report, uint len, int lc)
+        {
+            uint n = (uint)UsageBuf.Length;
+            int hr = N.HidP_GetUsages(N.HidP_Input, 0x0D, (ushort)lc, UsageBuf, ref n, pad.Preparsed, report, len);
+            if (hr < 0) return null;
+            bool tip = false;
+            for (int i = 0; i < n && i < UsageBuf.Length; i++)
+                if (UsageBuf[i] == 0x42) { tip = true; break; }
+            return tip;
+        }
+
+        /// <summary>读 clickpad 的 Button 1：1=按下，0=松开，-1=本帧里没有这个字段。</summary>
+        public static int ReadButton(Pad pad, IntPtr report, uint len)
+        {
+            if (pad == null || !pad.HasButton) return -1;
+            uint n = (uint)UsageBuf.Length;
+            int hr = N.HidP_GetUsages(N.HidP_Input, 0x09, 0, UsageBuf, ref n, pad.Preparsed, report, len);
+            if (hr >= 0)
+            {
+                for (int i = 0; i < n && i < UsageBuf.Length; i++)
+                    if (UsageBuf[i] == 1) return 1;
+                return 0;
+            }
+            uint v;
+            if (N.HidP_GetUsageValue(N.HidP_Input, 0x09, 0, 0x01, out v, pad.Preparsed, report, len) >= 0)
+                return v != 0 ? 1 : 0;
+            return -1;
         }
 
         /// <summary>取本帧所有"仍在接触"的触点；空槽位、重复上报、已抬起的都会被过滤掉。</summary>
@@ -406,10 +566,19 @@ namespace TouchTab
                 }
                 if (dup) continue;
 
-                // 标志字节：bit0 = in range，bit1 = in contact。
-                // 抬手时设备会再发一条 "0x01"（还在范围内、已不接触），这就是抬手事实本身。
-                int flag = FindFlag(copy, (int)vx, (int)vy);
-                if (flag >= 0 && (flag & 0x02) == 0) continue;
+                // 优先按描述符读每根手指的 Tip Switch（0x0D/0x42），不依赖私有报文布局。
+                // Apple 等 16 位 Contact ID 的设备每槽不是 5 字节，旧的 FindFlag 会失效。
+                bool? tip = TipSwitchDown(pad, report, len, lc);
+                if (tip.HasValue)
+                {
+                    if (!tip.Value) continue;
+                }
+                else
+                {
+                    // 读不到 button usage 时，退回原来的标志字节：bit0 = in range，bit1 = in contact。
+                    int flag = FindFlag(copy, (int)vx, (int)vy);
+                    if (flag >= 0 && (flag & 0x02) == 0) continue;
+                }
 
                 int cidVal = -1;
                 uint cid;
@@ -779,6 +948,291 @@ namespace TouchTab
         }
     }
 
+    // ---------------------------------------------------------------- 模拟笔注入
+    //
+    // 和触摸不同，笔有三种状态：
+    //   悬停  INRANGE + UPDATE（没有 INCONTACT，pressure=0）—— 系统里看到笔在屏幕上方移动
+    //   落笔  DOWN | INRANGE | INCONTACT，移动时 UPDATE | INRANGE | INCONTACT，pressure>0
+    //   离开  先 UP，再发一帧不带 INRANGE 的 UPDATE
+    // PT_PEN 只能注入 1 支笔；合成笔的悬停/落笔状态需要约每 50ms 重发一次，否则会被系统超时取消。
+    internal sealed class PenInjector
+    {
+        private const int WatchdogMs = 600;   // 触控板彻底不再上报时的最后保险
+        private const int KeepAliveMs = 50;   // 悬停/落笔状态续命间隔（约 50ms 重发一次）
+
+        private IntPtr _device = IntPtr.Zero;
+        private volatile bool _stop;
+        private bool _mouse;          // true = 系统不允许合成笔，退回 SendInput 鼠标模拟（悬停=移动，落笔=左键按下）
+        private bool _inRange;
+        private bool _down;
+        private bool _new;
+        private int _x, _y;
+        private long _lastReportAt;
+        private long _lastSentAt;
+        private uint _frame;
+        private readonly object _lock = new object();
+        private Thread _loop;
+        private readonly N.POINTER_TYPE_INFO[] _batch = new N.POINTER_TYPE_INFO[1];
+
+        public bool Ready;
+        public string LastError = "";
+        public string Engine = "";
+        public bool Fallback
+        {
+            get { return _mouse; }
+        }
+        public int Pressure = 512;   // 按下时固定 50% 压力（0..1024），触控板没有可用的压感就只报这个常量
+
+        public bool Init()
+        {
+            Shutdown();
+            _device = N.CreateSyntheticPointerDevice(N.PT_PEN, 1, N.TOUCH_FEEDBACK_DEFAULT);
+            if (_device == IntPtr.Zero)
+            {
+                // 有些系统（例如 Windows Server / 精简版）不允许创建合成笔设备，返回 ERROR_ACCESS_DENIED。
+                // 笔的核心手感是「摸着=悬停，按压=落笔」，用绝对坐标鼠标 + 左键也能做到，只是应用看到的是鼠标。
+                int err = Marshal.GetLastWin32Error();
+                _mouse = true;
+                Engine = "鼠标兼容（合成笔不可用 err=" + err + "）";
+                LastError = "CreateSyntheticPointerDevice(PT_PEN) err=" + err + "，已回退鼠标模拟";
+            }
+            else
+            {
+                _mouse = false;
+                Engine = "合成笔设备";
+                LastError = "";
+            }
+            lock (_lock) { _inRange = false; _down = false; _new = true; _x = 0; _y = 0; _frame = 0; }
+            _lastReportAt = Time.Now;
+            _lastSentAt = 0;
+            _stop = false;
+            _loop = new Thread(Loop);
+            _loop.IsBackground = true;
+            _loop.Start();
+            Ready = true;
+            return true;
+        }
+
+        public void Shutdown()
+        {
+            try { Leave(); } catch { }
+            _stop = true;
+            Thread t = _loop;
+            _loop = null;
+            if (t != null)
+            {
+                try { t.Join(300); }
+                catch { }
+            }
+            lock (_lock) { _inRange = false; _down = false; }
+            if (_device != IntPtr.Zero)
+            {
+                N.DestroySyntheticPointerDevice(_device);
+                _device = IntPtr.Zero;
+            }
+            Ready = false;
+        }
+
+        public void MarkReport()
+        {
+            _lastReportAt = Time.Now;
+        }
+
+        public bool IsDown
+        {
+            get { lock (_lock) return _down; }
+        }
+
+        public bool InRange
+        {
+            get { lock (_lock) return _inRange; }
+        }
+
+        private void SendLocked(uint flags)
+        {
+            if (_mouse) { SendMouseLocked(flags); return; }
+            if (_device == IntPtr.Zero) return;
+            _frame++;
+            N.POINTER_TYPE_INFO info = new N.POINTER_TYPE_INFO();
+            info.Type = N.PT_PEN;
+            N.POINTER_PEN_INFO pen = new N.POINTER_PEN_INFO();
+            pen.pointerInfo.pointerType = N.PT_PEN;
+            pen.pointerInfo.pointerId = 0;
+            pen.pointerInfo.frameId = _frame;
+            pen.pointerInfo.pointerFlags = flags;
+            pen.pointerInfo.ptPixelLocation.X = _x;
+            pen.pointerInfo.ptPixelLocation.Y = _y;
+            pen.pointerInfo.ptPixelLocationRaw = pen.pointerInfo.ptPixelLocation;
+            pen.penFlags = 0;
+            pen.penMask = N.PEN_MASK_PRESSURE;
+            pen.pressure = _down ? (uint)Math.Max(0, Math.Min(1024, Pressure)) : 0;
+            info.Pen = pen;
+            _batch[0] = info;
+            if (!N.InjectSyntheticPointerInput(_device, _batch, 1))
+                LastError = "InjectSyntheticPointerInput(pen) err=" + Marshal.GetLastWin32Error();
+            _lastSentAt = Time.Now;
+        }
+
+        // 鼠标兼容回退：悬停 = 绝对坐标移动；落笔 = 左键按下；抬笔 = 左键松开。
+        // 应用看到的是鼠标而不是笔：没有压感/倾斜，但「触摸悬停、按压落笔」的手感一致。
+        private void SendMouseLocked(uint flags)
+        {
+            bool down = (flags & N.POINTER_FLAG_DOWN) != 0;
+            bool up = (flags & N.POINTER_FLAG_UP) != 0;
+            bool inRange = (flags & N.POINTER_FLAG_INRANGE) != 0;
+
+            uint mf = N.MOUSEEVENTF_ABSOLUTE | N.MOUSEEVENTF_VIRTUALDESK;
+            if (down) mf |= N.MOUSEEVENTF_MOVE | N.MOUSEEVENTF_LEFTDOWN;
+            else if (up) mf |= N.MOUSEEVENTF_LEFTUP;
+            else if (inRange) mf |= N.MOUSEEVENTF_MOVE;
+            else { _lastSentAt = Time.Now; return; }   // 鼠标没有“离开悬停范围”的状态
+
+            int vx = N.GetSystemMetrics(N.SM_XVIRTUALSCREEN);
+            int vy = N.GetSystemMetrics(N.SM_YVIRTUALSCREEN);
+            int vw = Math.Max(1, N.GetSystemMetrics(N.SM_CXVIRTUALSCREEN));
+            int vh = Math.Max(1, N.GetSystemMetrics(N.SM_CYVIRTUALSCREEN));
+            int nx = (int)Math.Round((_x - vx) * 65535.0 / Math.Max(1, vw - 1));
+            int ny = (int)Math.Round((_y - vy) * 65535.0 / Math.Max(1, vh - 1));
+            if (nx < 0) nx = 0; else if (nx > 65535) nx = 65535;
+            if (ny < 0) ny = 0; else if (ny > 65535) ny = 65535;
+
+            N.INPUT[] batch = new N.INPUT[1];
+            batch[0].type = N.INPUT_MOUSE;
+            batch[0].mi.dx = nx;
+            batch[0].mi.dy = ny;
+            batch[0].mi.dwFlags = mf;
+            batch[0].mi.dwExtraInfo = IntPtr.Zero;
+            uint sent = N.SendInput(1, batch, Marshal.SizeOf(typeof(N.INPUT)));
+            if (sent != 1) LastError = "SendInput(mouse) err=" + Marshal.GetLastWin32Error();
+            _lastSentAt = Time.Now;
+        }
+
+        // 笔在屏幕上方悬停 / 悬停中移动；如果上一帧还是落笔状态，这一帧就是抬笔后回到悬停。
+        private void HoverLocked(int x, int y)
+        {
+            if (!_inRange)
+            {
+                _inRange = true;
+                _down = false;
+                _x = x;
+                _y = y;
+                uint f = N.POINTER_FLAG_INRANGE | N.POINTER_FLAG_UPDATE;
+                if (_new) { f |= N.POINTER_FLAG_NEW; _new = false; }
+                SendLocked(f);
+                return;
+            }
+            if (_down)
+            {
+                _down = false;
+                _x = x;
+                _y = y;
+                SendLocked(N.POINTER_FLAG_UP);
+                SendLocked(N.POINTER_FLAG_INRANGE | N.POINTER_FLAG_UPDATE);
+                return;
+            }
+            if (x != _x || y != _y)
+            {
+                _x = x;
+                _y = y;
+                SendLocked(N.POINTER_FLAG_INRANGE | N.POINTER_FLAG_UPDATE);
+            }
+        }
+
+        public void Hover(int x, int y)
+        {
+            lock (_lock)
+            {
+                if (!Ready) return;
+                HoverLocked(x, y);
+            }
+        }
+
+        public void Press(int x, int y)
+        {
+            lock (_lock)
+            {
+                if (!Ready) return;
+                if (!_inRange) HoverLocked(x, y);   // 先入范围悬停，再落笔
+                if (!_down)
+                {
+                    _down = true;
+                    _x = x;
+                    _y = y;
+                    SendLocked(N.POINTER_FLAG_DOWN | N.POINTER_FLAG_INRANGE | N.POINTER_FLAG_INCONTACT);
+                }
+                else if (x != _x || y != _y)
+                {
+                    _x = x;
+                    _y = y;
+                    SendLocked(N.POINTER_FLAG_UPDATE | N.POINTER_FLAG_INRANGE | N.POINTER_FLAG_INCONTACT);
+                }
+            }
+        }
+
+        /// <summary>按压保持，但本帧没有触点坐标（button-only 报文）：在最后位置继续落笔。</summary>
+        public void PressAtLast()
+        {
+            lock (_lock)
+            {
+                if (!Ready || !_inRange || _down) return;
+                _down = true;
+                SendLocked(N.POINTER_FLAG_DOWN | N.POINTER_FLAG_INRANGE | N.POINTER_FLAG_INCONTACT);
+            }
+        }
+
+        public void Leave()
+        {
+            lock (_lock)
+            {
+                if (!Ready) return;
+                LeaveLocked();
+            }
+        }
+
+        private void LeaveLocked()
+        {
+            if (!_inRange && !_down) return;
+            if (_down)
+            {
+                _down = false;
+                SendLocked(N.POINTER_FLAG_UP);
+            }
+            if (_inRange)
+            {
+                _inRange = false;
+                SendLocked(N.POINTER_FLAG_UPDATE);   // 不带 INRANGE：离开悬停范围
+            }
+        }
+
+        public void ReleaseAll()
+        {
+            Leave();
+        }
+
+        private void Loop()
+        {
+            while (!_stop)
+            {
+                Thread.Sleep(20);
+                if (_stop || !Ready) continue;
+                lock (_lock)
+                {
+                    if (!_inRange && !_down) continue;
+                    long now = Time.Now;
+                    if (now - _lastReportAt > WatchdogMs)
+                    {
+                        LeaveLocked();
+                        continue;
+                    }
+                    if (_mouse) continue;   // 鼠标不需要周期性续命；watchdog 仍然保留
+                    if (now - _lastSentAt < KeepAliveMs) continue;
+                    if (_down) SendLocked(N.POINTER_FLAG_UPDATE | N.POINTER_FLAG_INRANGE | N.POINTER_FLAG_INCONTACT);
+                    else SendLocked(N.POINTER_FLAG_INRANGE | N.POINTER_FLAG_UPDATE);
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- 屏蔽其他指针
     internal static class Blocker
     {
@@ -826,18 +1280,25 @@ namespace TouchTab
     internal sealed class Config
     {
         public string Path = "";
-        public string Hotkey = "Ctrl+F9";
+        public string Hotkey = "Ctrl+Alt+F9";
         public bool BlockOthers = true;
         public int ScreenIndex = 0;
         public double AreaWidth = 100.0;    // 横向有效区域占触控板的百分比
         public double AreaHeight = 100.0;   // 纵向有效区域占触控板的百分比
         public bool ShowDots = false;           // 触控小白点总开关
         public bool HideDotsFullscreen = true;  // 全屏时不画小白点
+        public bool PenMode = false;            // 主窗口当前选的模式：false=平板触摸，true=模拟笔（触摸悬停/按压落笔）
+        // 笔模式落笔方式：0 = 按住才落笔（松开抬笔）；1 = 按一下锁定落笔、再按一下抬笔；
+        // 2 = 连点两下后按住不放，识别为落笔（抬手即抬笔，不用按压，适合按压力度大的触控板）
+        public int PenClickMode = 0;
 
         public static Config Load(string path)
         {
             Config c = new Config();
             c.Path = path;
+            bool legacyLatch = false;
+            bool hasClickMode = false;
+            int clickMode = 0;
             try
             {
                 if (!File.Exists(path)) return c;
@@ -859,9 +1320,20 @@ namespace TouchTab
                         c.ShowDots = v == "1" || string.Equals(v, "True", StringComparison.OrdinalIgnoreCase);
                     else if (string.Equals(k, "HideDotsFullscreen", StringComparison.OrdinalIgnoreCase))
                         c.HideDotsFullscreen = v == "1" || string.Equals(v, "True", StringComparison.OrdinalIgnoreCase);
+                    else if (string.Equals(k, "PenMode", StringComparison.OrdinalIgnoreCase))
+                        c.PenMode = v == "1" || string.Equals(v, "True", StringComparison.OrdinalIgnoreCase);
+                    else if (string.Equals(k, "PenLatch", StringComparison.OrdinalIgnoreCase))
+                        legacyLatch = v == "1" || string.Equals(v, "True", StringComparison.OrdinalIgnoreCase);
+                    else if (string.Equals(k, "PenClickMode", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int m;
+                        if (int.TryParse(v, out m)) { clickMode = m; hasClickMode = true; }
+                    }
                 }
             }
             catch { }
+            if (hasClickMode) c.PenClickMode = Math.Max(0, Math.Min(2, clickMode));
+            else if (legacyLatch) c.PenClickMode = 1;
             return c;
         }
 
@@ -874,6 +1346,8 @@ namespace TouchTab
             AreaHeight = s.AreaHeight;
             ShowDots = s.ShowDots;
             HideDotsFullscreen = s.HideDotsFullscreen;
+            PenMode = s.PenMode;
+            PenClickMode = s.PenClickMode;
         }
 
         private static int ToInt(string s, int fallback)
@@ -903,6 +1377,9 @@ namespace TouchTab
                 sb.AppendLine("AreaHeight=" + AreaHeight.ToString("0.0", CultureInfo.InvariantCulture));
                 sb.AppendLine("ShowDots=" + (ShowDots ? "True" : "False"));
                 sb.AppendLine("HideDotsFullscreen=" + (HideDotsFullscreen ? "True" : "False"));
+                sb.AppendLine("PenMode=" + (PenMode ? "True" : "False"));
+                sb.AppendLine("PenLatch=" + (PenClickMode == 1 ? "True" : "False"));
+                sb.AppendLine("PenClickMode=" + PenClickMode);
                 File.WriteAllText(Path, sb.ToString(), Encoding.UTF8);
             }
             catch { }
@@ -1162,11 +1639,37 @@ namespace TouchTab
     {
         private const int HotkeyId = 0x501;
         private const int TestHotkeyId = 0x502;
+        // 连点两下后按住 = 落笔（轻点或快速点击都算“点”，不用一直按着）
+        private const int TapMaxMs = 350;     // 单次“点”最长按住时间
+        private const int TapGapMs = 700;     // 两次“点”之间允许的最长间隔
+        private const int TapEngageMs = 160;  // 点完后按住多久算“按住不放”
+        private const int TapSlopPx = 80;     // 一次“点”允许的小位移（屏幕像素）
 
         private readonly Config _cfg;
         private readonly Injector _inj = new Injector();
+        private readonly PenInjector _pen = new PenInjector();
         private Pad _pad;
-        private int _mode;   // 0 关闭 / 1 平板模式
+        private int _mode;   // 0 关闭 / 1 平板模式（触摸）/ 2 笔模式
+        private bool _penButtonDown;
+        private bool _lastPenDown;
+        private bool _penLatched;      // 兼容模式：按压锁笔状态（true=保持落笔，直到下一次按压才抬起）
+        private long _penLatchAt;      // 上次锁笔切换时间，用来防按键抖动
+        private bool _penTapDown;      // 连点两下后按住：当前是否处于“按住不放 = 落笔”状态
+        private int _tapCount;         // 已经完成的连续轻点次数
+        private long _lastTapAt;       // 上一次“点”结束的时间
+        private bool _lastTapWasButton; // 上一次“点”是快速按压（Button 1）还是轻点接触
+        private bool _tapDownByTap;    // 当前落笔是由“点够两下后松指/按住”触发的（用于快速抬起时保留连点计数）
+        private long _tapDownAt;       // 由“点”触发落笔的时间
+        private long _holdStartAt;     // 从什么时候开始“按住不放”（接触开始/点结束/按键松开）
+        private bool _touchWasActive;  // 上一帧是否有手指接触（用于识别轻点的开始/结束）
+        private long _touchStartAt;    // 本次接触开始时间
+        private int _touchStartX, _touchStartY;   // 本次接触开始时的屏幕坐标
+        private bool _touchMoved;      // 本次接触是否已经移动超过轻点容差
+        private bool _contactHadButton; // 本次接触期间有没有按过 Button 1
+        private bool _btnPrev;         // 上一帧的 Button 1 状态
+        private long _btnDownAt;       // Button 1 按下的时间
+        private int _btnDownX, _btnDownY;  // Button 1 按下时的位置
+        private bool _btnMoved;        // Button 1 按住期间是否移动超过容差
 
         private IntPtr _rawBuf = IntPtr.Zero;
         private int _rawBufSize;
@@ -1187,6 +1690,8 @@ namespace TouchTab
         private Label _hint;
         private Label _device;
         private Label _note;
+        private ComboBox _modeBox;
+        private bool _uiSync;
         private NotifyIcon _tray;
         private ToolStripMenuItem _menuMode;
         private System.Windows.Forms.Timer _watch;
@@ -1201,12 +1706,12 @@ namespace TouchTab
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) _k = Math.Max(1f, g.DpiX / 96f);
 
             AutoScaleMode = AutoScaleMode.None;
-            Text = "触控板平板模式";
+            Text = "触控板平板 / 笔模式";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(248, 248, 250);
-            ClientSize = new Size(S(420), S(296));
+            ClientSize = new Size(S(420), S(332));
 
             _tip = new ToolTip();
             _tip.InitialDelay = 600;
@@ -1214,24 +1719,44 @@ namespace TouchTab
             _tip.ReshowDelay = 100;
             _tip.ShowAlways = true;
 
-            Label title = AddLabel(16, 14, 320, 26, "触控板 → 平板模式", 11.5f, FontStyle.Bold);
+            Label title = AddLabel(16, 14, 360, 26, "触控板 → 平板 / 笔模式", 11.5f, FontStyle.Bold);
             title.ForeColor = Color.FromArgb(28, 28, 32);
 
             _status = AddLabel(16, 46, 320, 24, "已关闭", 9.5f, FontStyle.Bold);
             _status.ForeColor = Color.FromArgb(120, 120, 126);
 
+            AddLabel(16, 82, 40, 24, "模式", 9f, FontStyle.Regular);
+            _modeBox = new ComboBox();
+            _modeBox.DropDownStyle = ComboBoxStyle.DropDownList;
+            _modeBox.Bounds = new Rectangle(S(60), S(78), S(160), S(26));
+            _modeBox.Font = new Font(FontFamily.GenericSansSerif, 9f);
+            _modeBox.Items.Add("平板模式（触摸）");
+            _modeBox.Items.Add("笔模式（悬停 / 落笔）");
+            _modeBox.SelectedIndex = _cfg.PenMode ? 1 : 0;
+            _modeBox.SelectedIndexChanged += delegate
+            {
+                if (_uiSync) return;
+                _cfg.PenMode = _modeBox.SelectedIndex == 1;
+                _cfg.Save();
+                if (_mode != 0) SetMode(_cfg.PenMode ? 2 : 1);
+                else UpdateUi();
+            };
+            Controls.Add(_modeBox);
+            Label modeHint = AddLabel(228, 82, 176, 24, "笔：触摸=悬停，按压=落笔", 8.5f, FontStyle.Regular);
+            modeHint.ForeColor = Color.Gray;
+
             _toggle = new Button();
-            _toggle.Bounds = new Rectangle(S(16), S(78), S(388), S(46));
+            _toggle.Bounds = new Rectangle(S(16), S(114), S(388), S(46));
             _toggle.Text = "开启平板模式";
             _toggle.Font = new Font(FontFamily.GenericSansSerif, 10.5f, FontStyle.Bold);
-            _toggle.Click += delegate { SetTablet(_mode == 0); };
+            _toggle.Click += delegate { ToggleMode(); };
             Controls.Add(_toggle);
 
-            AddLabel(16, 138, 44, 24, "热键", 9f, FontStyle.Regular);
+            AddLabel(16, 174, 44, 24, "热键", 9f, FontStyle.Regular);
 
             _hk = new HotkeyBox();
             _hk.Value = _cfg.Hotkey;
-            _hk.Bounds = new Rectangle(S(62), S(136), S(150), S(28));
+            _hk.Bounds = new Rectangle(S(62), S(172), S(150), S(28));
             _hk.Font = new Font(FontFamily.GenericSansSerif, 10f);
             _hk.Changed += delegate { ApplyHotkey(_hk.Value); };
             // 录入期间先注销热键，否则按下旧组合会先把模式切了
@@ -1239,19 +1764,20 @@ namespace TouchTab
             _hk.CaptureEnd += delegate { ApplyHotkey(_cfg.Hotkey); };
             Controls.Add(_hk);
 
-            _hint = AddLabel(218, 138, 186, 24, "点框后按组合键", 8.5f, FontStyle.Regular);
+            _hint = AddLabel(218, 174, 186, 24, "点框后按组合键", 8.5f, FontStyle.Regular);
             _hint.ForeColor = Color.Gray;
 
-            AddButton(16, 176, 110, 32, "设置…", delegate { OpenSettings(); });
+            AddButton(16, 212, 110, 32, "设置…", delegate { OpenSettings(); });
 
-            _device = AddLabel(16, 216, 388, 22, "设备：检测中…", 8.5f, FontStyle.Regular);
+            _device = AddLabel(16, 252, 388, 22, "设备：检测中…", 8.5f, FontStyle.Regular);
             _device.ForeColor = Color.FromArgb(120, 120, 126);
 
-            _note = AddLabel(16, 242, 388, 22, "", 8.5f, FontStyle.Regular);
+            _note = AddLabel(16, 278, 388, 22, "", 8.5f, FontStyle.Regular);
             _note.ForeColor = Color.FromArgb(120, 120, 126);
 
-            _tip.SetToolTip(_status, "热键或按钮切换。进入平板模式后，触控板上的手指会变成系统原生的触摸输入。");
-            _tip.SetToolTip(_toggle, "开启后触控板不再移动鼠标，而是向系统注入真实的触摸事件。\r\n再次按下（或按热键）退出。");
+            _tip.SetToolTip(_status, "热键或按钮切换。平板模式：触控板上的手指变成系统原生的触摸输入。\r\n笔模式：手指摸着触控板就是笔悬停，按下去（clickpad 按压）就是落笔。");
+            _tip.SetToolTip(_modeBox, "平板模式：触摸输入（原来的行为）。\r\n笔模式：向系统注入合成笔——手指摸着触控板时笔悬停移动，按压触控板时落笔，松开回到悬停。");
+            _tip.SetToolTip(_toggle, "开启当前选的模式。再次按下（或按热键）退出。");
             _tip.SetToolTip(_hk, "点一下输入框，然后直接按下新的组合键。必须带 Ctrl 或 Alt。");
 
             BuildTray();
@@ -1267,14 +1793,14 @@ namespace TouchTab
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("显示窗口", null, delegate { ShowFromTray(); });
             menu.Items.Add(new ToolStripSeparator());
-            _menuMode = new ToolStripMenuItem("开启平板模式", null, delegate { SetTablet(_mode == 0); });
+            _menuMode = new ToolStripMenuItem("开启平板模式", null, delegate { ToggleMode(); });
             menu.Items.Add(_menuMode);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出", null, delegate { ExitApp(); });
 
             _tray = new NotifyIcon();
             _tray.Icon = SystemIcons.Application;
-            _tray.Text = "触控板平板模式";
+            _tray.Text = "触控板平板 / 笔模式";
             _tray.ContextMenuStrip = menu;
             _tray.Visible = true;
             _tray.DoubleClick += delegate { ShowFromTray(); };
@@ -1297,7 +1823,7 @@ namespace TouchTab
                 _balloonShown = true;
                 try
                 {
-                    _tray.ShowBalloonTip(1500, "触控板平板模式",
+                    _tray.ShowBalloonTip(1500, "触控板平板 / 笔模式",
                         "已缩到托盘，按 " + _cfg.Hotkey + " 仍可切换。", ToolTipIcon.Info);
                 }
                 catch { }
@@ -1426,7 +1952,7 @@ namespace TouchTab
 
         public void ApplyConfig()
         {
-            if (_mode == 1) Blocker.Active = _cfg.BlockOthers;
+            if (!_testDots) Blocker.Active = (_mode != 0) && (_cfg.BlockOthers || _mode == 2);
             UpdateUi();
             UpdateDots();
         }
@@ -1442,7 +1968,9 @@ namespace TouchTab
 
             if (on)
             {
-                if (_mode == 1) _inj.ReleaseAll();  // 先把按着的手松开，免得卡住
+                if (_mode == 1) _inj.ReleaseAll();     // 先把按着的手/笔松开，免得卡住
+                else if (_mode == 2) _pen.ReleaseAll();
+                ResetPenGesture();
                 _testDots = true;
 
                 // 测试期间屏蔽真实鼠标，唯一出口是全局 ESC
@@ -1457,7 +1985,7 @@ namespace TouchTab
             {
                 N.UnregisterHotKey(Handle, TestHotkeyId);
                 _testDots = false;
-                Blocker.Active = (_mode == 1) && _cfg.BlockOthers;
+                Blocker.Active = (_mode != 0) && (_cfg.BlockOthers || _mode == 2);
                 UpdateDots();
             }
         }
@@ -1492,7 +2020,7 @@ namespace TouchTab
         private void UpdateDots()
         {
             // 测试死区不经过小白点总开关：测试时只显示落点，不注入触摸
-            bool want = _testDots || (_cfg.ShowDots && _mode == 1);
+            bool want = _testDots || (_cfg.ShowDots && _mode != 0);
             if (want && _cfg.HideDotsFullscreen && ForegroundIsFullscreen()) want = false;
 
             if (want)
@@ -1530,7 +2058,7 @@ namespace TouchTab
             }
             if (m.Msg == N.WM_HOTKEY && m.WParam.ToInt32() == HotkeyId)
             {
-                SetTablet(_mode == 0);
+                ToggleMode();
                 return;
             }
             if (m.Msg == N.WM_HOTKEY && m.WParam.ToInt32() == TestHotkeyId)
@@ -1585,8 +2113,93 @@ namespace TouchTab
             }
 
             _inj.MarkReport();
+            _pen.MarkReport();
 
             int n = Ptp.ReadContacts(_pad, report, len, _lcs, _ids, _xs, _ys, Injector.Max);
+
+            if (_mode == 2)
+            {
+                // 笔模式：触摸板上的接触 = 悬停；clickpad 的 Button 1 按下 = 落笔。
+                // PenClickMode 决定落笔方式：0 按住才落笔 / 1 按一下锁定再按一下抬笔 / 2 连点两下后按住 = 落笔。
+                int btn = Ptp.ReadButton(_pad, report, len);
+                if (btn >= 0)
+                {
+                    bool nowDown = btn == 1;
+                    if (_cfg.PenClickMode == 1)
+                    {
+                        long now = Time.Now;
+                        if (nowDown && !_penButtonDown && now - _penLatchAt > 80)
+                        {
+                            _penLatched = !_penLatched;
+                            _penLatchAt = now;
+                        }
+                    }
+                    else
+                    {
+                        _penLatched = false;
+                    }
+                    _penButtonDown = nowDown;
+                }
+
+                if (n > 0)
+                {
+                    for (int i = 0; i < n; i++) Map(_xs[i], _ys[i], out _pxs[i], out _pys[i]);
+                    if (_overlay != null && _overlay.Visible)
+                    {
+                        for (int i = 0; i < n; i++)
+                        {
+                            _dots[i].X = _pxs[i];
+                            _dots[i].Y = _pys[i];
+                        }
+                        _overlay.SetPoints(_dots, n);
+                    }
+                }
+                else if (_overlay != null && _overlay.Visible)
+                {
+                    _overlay.ClearPoints();
+                }
+
+                // 测试死区期间只画点，不注入笔
+                if (_testDots) return;
+
+                // 连点两下后按住 = 落笔（只看轻点/接触，不需要按压）
+                if (_cfg.PenClickMode == 2) UpdateTapDrag(n > 0, Time.Now);
+                else { _penTapDown = false; _tapDownByTap = false; _tapCount = 0; _touchWasActive = false; _btnPrev = _penButtonDown; }
+
+                bool down;
+                if (_cfg.PenClickMode == 1) down = _penLatched;
+                else if (_cfg.PenClickMode == 2) down = _penTapDown || _penButtonDown;
+                else down = _penButtonDown;
+
+                if (n > 0)
+                {
+                    if (down) _pen.Press(_pxs[0], _pys[0]);
+                    else _pen.Hover(_pxs[0], _pys[0]);
+                }
+                else
+                {
+                    // 没有触点：可能是 button-only 报文（按压时电容面没触点），也可能是手指离开了
+                    if (down && _penButtonDown)
+                    {
+                        _pen.PressAtLast();
+                    }
+                    else
+                    {
+                        _pen.Leave();
+                        if (_cfg.PenClickMode == 1) _penLatched = false;
+                        if (_cfg.PenClickMode == 2) _penTapDown = false;
+                    }
+                }
+
+                bool downNow = _pen.IsDown;
+                if (downNow != _lastPenDown)
+                {
+                    _lastPenDown = downNow;
+                    UpdateUi();
+                }
+                return;
+            }
+
             if (n == 0)
             {
                 // 这一帧一个接触中的触点都没有：立即全松，绝不能让下一次触摸续上上一次
@@ -1611,6 +2224,109 @@ namespace TouchTab
             if (_mode != 1 || _testDots) return;
 
             _inj.Frame(n, _lcs, _ids, _xs, _ys, _pxs, _pys);
+        }
+
+        // 「连点两下后按住不放 = 落笔」的状态机（PenClickMode=2）。
+        // “点”有两种，混着算也可以：
+        //   · 轻点：手指快速接触一下触控板（<= TapMaxMs）、位移 <= TapSlopPx，没有按压 Button 1；
+        //   · 快点：快速按压 Button 1 一下（<= TapMaxMs）、位移 <= TapSlopPx。
+        // 点够两下之后再接触并按住 = 立刻落笔（马上移动也能画）；只点了一下后再按住不放，
+        // 按住 >= TapEngageMs 也算落笔（按 Button 1 那一下除外，要够两下）。手指抬起即抬笔。
+        // Button 1 按住仍然照常落笔，不受这个状态机影响。
+        private void UpdateTapDrag(bool touching, long now)
+        {
+            bool btn = _penButtonDown;
+            bool prevBtn = _btnPrev;
+
+            // 1) Button 1 的按下/松开沿：快速点一下也算一次“点”
+            if (btn && !prevBtn)
+            {
+                _btnDownAt = now;
+                _btnMoved = false;
+                if (touching) { _btnDownX = _pxs[0]; _btnDownY = _pys[0]; }
+                else { _btnMoved = true; }   // 没有触点的 button-only 按压不算“点”
+                _contactHadButton = true;
+            }
+            if (btn && touching && !_btnMoved)
+            {
+                int dx = _pxs[0] - _btnDownX;
+                int dy = _pys[0] - _btnDownY;
+                if (dx * dx + dy * dy > TapSlopPx * TapSlopPx) _btnMoved = true;
+            }
+            if (!btn && prevBtn)
+            {
+                if (!_btnMoved && now - _btnDownAt <= TapMaxMs) RegisterTap(now, touching, true);
+                _holdStartAt = now;
+            }
+            _btnPrev = btn;
+
+            // 2) 手指接触的起止：短促的轻点也记一次“点”
+            if (touching && !_touchWasActive)
+            {
+                if (now - _lastTapAt > TapGapMs) _tapCount = 0;
+                _touchStartAt = now;
+                _touchStartX = _pxs[0];
+                _touchStartY = _pys[0];
+                _touchMoved = false;
+                _contactHadButton = btn;
+                _touchWasActive = true;
+                _holdStartAt = now;
+                // 已经点够两下：这一次手指一按住就立刻落笔，马上移动也能画
+                if (_tapCount >= 2) { _penTapDown = true; _tapDownByTap = false; }
+            }
+
+            if (touching)
+            {
+                if (!_touchMoved)
+                {
+                    int dx = _pxs[0] - _touchStartX;
+                    int dy = _pys[0] - _touchStartY;
+                    if (dx * dx + dy * dy > TapSlopPx * TapSlopPx) _touchMoved = true;
+                }
+                // 点了一下之后按住不放：从“点结束 / 手指落下 / 按键松开”起算，按住 >= TapEngageMs 就落笔
+                if (!_penTapDown && !btn && _tapCount >= 1
+                    && (!_lastTapWasButton || _tapCount >= 2)
+                    && now - _holdStartAt >= TapEngageMs)
+                {
+                    _penTapDown = true;
+                    _tapDownByTap = false;
+                }
+            }
+            else if (_touchWasActive)
+            {
+                // 手指抬起：短促、没怎么动、也没按过 Button 1 的接触算一次轻点
+                if (!_penTapDown && !_contactHadButton && !_touchMoved && now - _touchStartAt <= TapMaxMs)
+                    RegisterTap(now, false, false);
+                else if (!_penTapDown && !_contactHadButton)
+                    _tapCount = 0;
+                if (_penTapDown)
+                {
+                    // 连点两下后刚松手就快速抬起（还没来得及“按住”）：保留“已点够两下”，下一次接触直接落笔
+                    bool keepArmed = _tapDownByTap && _tapCount >= 2 && now - _tapDownAt <= TapMaxMs;
+                    _penTapDown = false;
+                    _tapDownByTap = false;
+                    if (!keepArmed) _tapCount = 0;
+                }
+                _touchWasActive = false;
+            }
+        }
+
+        private void RegisterTap(long now, bool touching, bool wasButton)
+        {
+            if (now - _lastTapAt > TapGapMs) _tapCount = 0;
+            _tapCount++;
+            if (_tapCount > 2) _tapCount = 2;
+            _lastTapAt = now;
+            _lastTapWasButton = wasButton;
+            _holdStartAt = now;
+            // 第二下是快速按压、松开时手指还按在板上：直接保持落笔（不用等 TapEngageMs），
+            // 若马上抬指则上面的 keepArmed 会保留连点计数，下一次按住直接落笔。
+            if (touching && _tapCount >= 2)
+            {
+                _penTapDown = true;
+                _tapDownByTap = true;
+                _tapDownAt = now;
+            }
         }
 
         private Rectangle Target
@@ -1657,41 +2373,77 @@ namespace TouchTab
             return n;
         }
 
-        private void SetTablet(bool on)
+        private int SelectedMode
         {
-            if (on)
+            get { return _cfg.PenMode ? 2 : 1; }
+        }
+
+        private void ResetPenGesture()
+        {
+            _penLatched = false;
+            _penTapDown = false;
+            _tapCount = 0;
+            _lastTapAt = 0;
+            _lastTapWasButton = false;
+            _tapDownByTap = false;
+            _tapDownAt = 0;
+            _holdStartAt = 0;
+            _touchWasActive = false;
+            _touchMoved = false;
+            _contactHadButton = false;
+            _btnPrev = false;
+            _btnDownAt = 0;
+            _btnMoved = false;
+            _penButtonDown = false;
+            _lastPenDown = false;
+        }
+
+        private void ToggleMode()
+        {
+            SetMode(_mode == 0 ? SelectedMode : 0);
+        }
+
+        // mode: 0 关闭 / 1 平板模式（触摸）/ 2 笔模式（悬停 + 落笔）
+        private void SetMode(int mode)
+        {
+            if (mode == _mode) return;
+
+            // 先干净地退出当前模式
+            if (_mode == 1)
+            {
+                _inj.ReleaseAll();
+                _inj.Shutdown();
+            }
+            else if (_mode == 2)
+            {
+                _pen.ReleaseAll();
+                _pen.Shutdown();
+            }
+            Blocker.Active = false;
+            _mode = 0;
+            ResetPenGesture();
+
+            if (mode != 0)
             {
                 // 顺序固定：先屏蔽其他指针，等系统装好钩子，再初始化注入
-                if (_cfg.BlockOthers)
+                // 笔模式始终屏蔽其他指针：否则触控板自带的鼠标会跟模拟笔/鼠标抢指针。
+                if (_cfg.BlockOthers || mode == 2)
                 {
                     Blocker.Active = true;
                     Thread.Sleep(30);
                 }
-                else
-                {
-                    Blocker.Active = false;
-                }
 
-                if (!_inj.Init())
+                bool ok = mode == 1 ? _inj.Init() : _pen.Init();
+                if (!ok)
                 {
                     Blocker.Active = false;
-                    _status.Text = "注入初始化失败：" + _inj.LastError;
+                    string err = mode == 1 ? _inj.LastError : _pen.LastError;
+                    UpdateUi();
+                    _status.Text = (mode == 1 ? "触摸注入初始化失败：" : "笔注入初始化失败：") + err;
                     _status.ForeColor = Color.Firebrick;
-                    _toggle.Text = "开启平板模式";
-                    _mode = 0;
                     return;
                 }
-                _mode = 1;
-            }
-            else
-            {
-                if (_mode == 1)
-                {
-                    _inj.ReleaseAll();
-                    _inj.Shutdown();
-                }
-                Blocker.Active = false;
-                _mode = 0;
+                _mode = mode;
             }
             UpdateUi();
             UpdateDots();
@@ -1699,12 +2451,20 @@ namespace TouchTab
 
         private void UpdateUi()
         {
+            _uiSync = true;
+            if (_modeBox != null) _modeBox.SelectedIndex = _cfg.PenMode ? 1 : 0;
+            _uiSync = false;
+
             if (_pad != null)
             {
+                int contactCount = 0;
+                if (_pad.ContactLink != null)
+                    for (int i = 0; i < _pad.ContactLink.Length; i++) if (_pad.ContactLink[i]) contactCount++;
                 _device.Text = "设备：" + _pad.ShortName + "　" + (_pad.MaxX - _pad.MinX + 1) + "×" + (_pad.MaxY - _pad.MinY + 1)
-                    + "　触点集合 " + (_pad.ContactLink == null ? 0 : _pad.ContactLink.Length);
+                    + "　触点 " + contactCount + "　按压 " + (_pad.HasButton ? "支持" : "不支持");
                 _tip.SetToolTip(_device, "坐标范围 X " + _pad.MinX + "~" + _pad.MaxX
                     + "\r\n坐标范围 Y " + _pad.MinY + "~" + _pad.MaxY
+                    + "\r\n按压（clickpad Button 1）：" + (_pad.HasButton ? "已报告，笔模式可以落笔" : "没报告，笔模式无法落笔")
                     + "\r\n设备路径：" + _pad.Name);
             }
             else
@@ -1731,15 +2491,37 @@ namespace TouchTab
                 Text = "触控板平板模式 — 运行中";
                 if (_menuMode != null) _menuMode.Text = "关闭平板模式";
                 if (_tray != null) _tray.Text = "触控板平板模式 · 运行中";
+                _tip.SetToolTip(_status, "热键或按钮切换。平板模式：触控板上的手指变成系统原生的触摸输入。\r\n笔模式：手指摸着触控板就是笔悬停，按下去（clickpad 按压）就是落笔。");
+            }
+            else if (_mode == 2)
+            {
+                string tag = "";
+                if (_cfg.PenClickMode == 1 && _penLatched) tag = "（锁定）";
+                else if (_cfg.PenClickMode == 2 && _penTapDown && !_penButtonDown) tag = "（点按）";
+                string clickModeText = _cfg.PenClickMode == 0 ? "按住才落笔，松开抬笔"
+                    : _cfg.PenClickMode == 1 ? "按一下锁定落笔，再按一下抬笔"
+                    : "连点两下后按住不放 = 落笔，抬手即抬笔（轻点，不用按压）";
+                _status.Text = "笔模式 已开启 · " + (_pen.IsDown ? "落笔" : "悬停") + tag + (_pen.Fallback ? " · 鼠标兼容" : " · 合成笔");
+                _status.ForeColor = Color.FromArgb(0, 140, 90);
+                _toggle.Text = "关闭笔模式";
+                Text = "触控板笔模式 — 运行中";
+                if (_menuMode != null) _menuMode.Text = "关闭笔模式";
+                if (_tray != null) _tray.Text = "触控板笔模式 · " + (_pen.IsDown ? "落笔" : "悬停");
+                _tip.SetToolTip(_status, "笔模式：手指摸着触控板 = 笔悬停移动；按压触控板（clickpad）= 落笔；松开按压 = 抬笔回到悬停；手指离开 = 笔离开。"
+                    + "\r\n落笔方式：" + clickModeText
+                    + "\r\n当前引擎：" + _pen.Engine
+                    + (_pen.Fallback ? "\r\n系统不允许创建合成笔设备，已用鼠标事件模拟（悬停=移动，落笔=左键）：应用看到的仍是鼠标，没有压感/倾斜。" : "\r\n原生合成笔：应用收到的是笔指针（PT_PEN），悬停/落笔/压感字段均可用。"));
             }
             else
             {
+                string name = _cfg.PenMode ? "笔模式" : "平板模式";
                 _status.Text = "已关闭";
                 _status.ForeColor = Color.FromArgb(120, 120, 126);
-                _toggle.Text = "开启平板模式";
-                Text = "触控板平板模式";
-                if (_menuMode != null) _menuMode.Text = "开启平板模式";
-                if (_tray != null) _tray.Text = "触控板平板模式";
+                _toggle.Text = "开启" + name;
+                Text = "触控板平板 / 笔模式";
+                if (_menuMode != null) _menuMode.Text = "开启" + name;
+                if (_tray != null) _tray.Text = "触控板平板 / 笔模式";
+                _tip.SetToolTip(_status, "热键或按钮切换。平板模式：触控板上的手指变成系统原生的触摸输入。\r\n笔模式：手指摸着触控板就是笔悬停，按下去（clickpad 按压）就是落笔。");
             }
         }
 
@@ -1758,6 +2540,11 @@ namespace TouchTab
             {
                 _inj.ReleaseAll();
                 _inj.Shutdown();
+            }
+            else if (_mode == 2)
+            {
+                _pen.ReleaseAll();
+                _pen.Shutdown();
             }
             Blocker.Active = false;
             if (_overlay != null)
@@ -1789,6 +2576,7 @@ namespace TouchTab
         private CheckBox _dots;
         private CheckBox _dotsFull;
         private CheckBox _block;
+        private ComboBox _penClickMode;
         private Button _test;
         private Label _testNote;
         private System.Windows.Forms.Timer _poll;
@@ -1811,7 +2599,7 @@ namespace TouchTab
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
             BackColor = Color.FromArgb(248, 248, 250);
-            ClientSize = new Size(S(440), S(546));
+            ClientSize = new Size(S(440), S(650));
 
             _tip = new ToolTip();
             _tip.InitialDelay = 600;
@@ -1883,8 +2671,31 @@ namespace TouchTab
             _tip.SetToolTip(_test, "把手指放在板上就能看到它落在屏幕哪个位置，按当前宽度/高度换算。\r\n"
                 + "一边调一边看，调完再关掉。\r\n测试期间不会真的去点屏幕，并且会屏蔽鼠标，只留 ESC 退出。");
 
+            // 笔模式
+            GroupBox gpb = AddGroup(12, 328, 416, 88, "笔模式");
+            AddLabel(gpb, 14, 26, 64, 22, "落笔方式", 9f);
+            _penClickMode = new ComboBox();
+            _penClickMode.DropDownStyle = ComboBoxStyle.DropDownList;
+            _penClickMode.Bounds = new Rectangle(S(82), S(22), S(320), S(26));
+            _penClickMode.Font = new Font(FontFamily.GenericSansSerif, 9f);
+            _penClickMode.Items.Add("按住才落笔，松开抬笔（常规）");
+            _penClickMode.Items.Add("按一下锁定落笔，再按一下抬笔");
+            _penClickMode.Items.Add("连点两下后按住不放，识别为落笔");
+            _penClickMode.SelectedIndex = Math.Max(0, Math.Min(2, _cfg.PenClickMode));
+            _penClickMode.SelectedIndexChanged += delegate { _cfg.PenClickMode = _penClickMode.SelectedIndex; Live(); };
+            gpb.Controls.Add(_penClickMode);
+            Label clickNote = AddLabel(gpb, 14, 56, 388, 22, "轻点两下后按住 = 落笔，抬手抬笔；不用按压，适合按压费劲的触控板", 8f);
+            clickNote.ForeColor = Color.Gray;
+            _tip.SetToolTip(_penClickMode, "笔模式下怎么算落笔：\r\n"
+                + "1. 按住才落笔：按住触控板（Button 1）才画，松开就抬笔（常规）。\r\n"
+                + "2. 按一下锁定：第一次按压开始落笔并保持，松手后继续画；下一次按压才抬笔。\r\n"
+                + "3. 连点两下后按住不放：轻点两下（或快速双击两下）触控板，然后把手指按住（不动或移动）= 落笔；手指抬起 = 抬笔。\r\n"
+                + "   判定很宽松：一次点 ≤0.35 秒、位移 80px 内、两下间隔 ≤0.7 秒都算；点够两下后一按住就落笔，只点一下后按住约 0.16 秒也会落笔。\r\n"
+                + "前两种适合按压力度大的触控板；第三种不用一直按压。");
+            _tip.SetToolTip(clickNote, "锁笔时主窗口状态栏显示「落笔（锁定）」，连点按住时显示「落笔（点按）」。\r\n只影响笔模式；平板模式不受影响。");
+
             // 小白点
-            GroupBox gd = AddGroup(12, 328, 416, 86, "触控小白点");
+            GroupBox gd = AddGroup(12, 424, 416, 86, "触控小白点");
             _dots = new CheckBox();
             _dots.Bounds = new Rectangle(S(14), S(22), S(388), S(24));
             _dots.Text = "显示触控小白点";
@@ -1901,26 +2712,27 @@ namespace TouchTab
             _dotsFull.CheckedChanged += delegate { _cfg.HideDotsFullscreen = _dotsFull.Checked; Live(); };
             gd.Controls.Add(_dotsFull);
 
-            _tip.SetToolTip(_dots, "平板模式下触摸时显示小白点。默认关。\r\n「测试死区」不受这个开关影响，测试时照样显示。");
+            _tip.SetToolTip(_dots, "平板 / 笔模式下触摸时显示小白点。默认关。\r\n「测试死区」不受这个开关影响，测试时照样显示。");
             _tip.SetToolTip(_dotsFull, "前台窗口铺满整块屏幕时（全屏游戏、全屏视频）自动收起小白点。\r\n"
                 + "浮动层会强制桌面窗口管理器做额外合成，全屏时可能掉帧。");
 
             // 指针
-            GroupBox gp = AddGroup(12, 422, 416, 76, "指针");
+            GroupBox gp = AddGroup(12, 518, 416, 76, "指针");
             _block = new CheckBox();
             _block.Bounds = new Rectangle(S(14), S(24), S(388), S(24));
-            _block.Text = "进入平板模式时屏蔽其他指针输入";
+            _block.Text = "平板模式屏蔽其他指针（笔模式始终屏蔽）";
             _block.Font = new Font(FontFamily.GenericSansSerif, 9f);
             _block.Checked = _cfg.BlockOthers;
             _block.CheckedChanged += delegate { _cfg.BlockOthers = _block.Checked; Live(); };
             gp.Controls.Add(_block);
 
             _tip.SetToolTip(_block, "开启后，进入平板模式时会装一个底层鼠标钩子，把真实的鼠标移动、点击、"
-                + "以及触控板自带的指针输入全部吞掉，只放过本程序注入的触摸。\r\n"
-                + "目的是避免鼠标指针和模拟触摸同时存在，导致双击、误触。\r\n关闭后鼠标和模拟触摸并存。");
+                + "以及触控板自带的指针输入全部吞掉，只放过本程序注入的触摸 / 笔。\r\n"
+                + "笔模式会始终开启屏蔽：否则触控板自带的鼠标会跟模拟笔（或鼠标兼容回退）抢指针。\r\n"
+                + "平板模式下关闭后，鼠标和模拟触摸并存。");
 
-            AddButton(12, 506, 110, 32, "保存", delegate { OnSave(); });
-            AddButton(132, 506, 110, 32, "取消", delegate { DialogResult = DialogResult.Cancel; Close(); });
+            AddButton(12, 602, 110, 32, "保存", delegate { OnSave(); });
+            AddButton(132, 602, 110, 32, "取消", delegate { DialogResult = DialogResult.Cancel; Close(); });
 
             _poll = new System.Windows.Forms.Timer();
             _poll.Interval = 200;
@@ -2063,6 +2875,7 @@ namespace TouchTab
             if (_dots != null) _cfg.ShowDots = _dots.Checked;
             if (_dotsFull != null) _cfg.HideDotsFullscreen = _dotsFull.Checked;
             if (_block != null) _cfg.BlockOthers = _block.Checked;
+            if (_penClickMode != null) _cfg.PenClickMode = Math.Max(0, Math.Min(2, _penClickMode.SelectedIndex));
             if (_owner != null) _owner.ApplyConfig();
         }
 
